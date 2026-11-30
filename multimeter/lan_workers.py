@@ -51,24 +51,43 @@ def prepare_lan(configurator, guid, configuration=None):
 def open_instrument(resource_manager, resource_name, require_ut8805e=False):
     instrument = None
     try:
-        instrument = resource_manager.open_resource(resource_name, open_timeout=5000)
+        instrument = resource_manager.open_resource(
+            resource_name,
+            open_timeout=5000,
+        )
         instrument.timeout = 5000
-        # USBTMC supplies an end-of-message marker. A newline terminator can
-        # leave the rest of that USB message for the next query to consume.
-        is_usbtmc = resource_name.upper().startswith("USB") and resource_name.upper().endswith("::INSTR")
-        instrument.read_termination = None if is_usbtmc else "\n"
-        instrument.write_termination = "\n"
+
+        is_serial = resource_name.upper().startswith("ASRL")
+        is_usbtmc = (
+            resource_name.upper().startswith("USB")
+            and resource_name.upper().endswith("::INSTR")
+        )
+
+        if is_serial:
+            instrument.baud_rate = 9600  # Сверьте со скоростью в настройках прибора
+            instrument.data_bits = 8
+            instrument.parity = Parity.none
+            instrument.stop_bits = StopBits.one
+            instrument.flow_control = ControlFlow.none
+            instrument.read_termination = "\n"
+            instrument.write_termination = "\n"
+        else:
+            # USBTMC использует маркер конца сообщения; лишний read terminator
+            # может помешать чтению ответа.
+            instrument.read_termination = None if is_usbtmc else "\n"
+            instrument.write_termination = "\n"
+
         identity = instrument.query("*IDN?").strip()
         if not identity:
             raise ValueError("Прибор не ответил на *IDN?.")
-        # This instrument's firmware reports UT8805 without the E suffix.
+
         fields = [field.strip().upper() for field in identity.split(",")]
         model = fields[1] if len(fields) > 1 else ""
         if require_ut8805e and model not in {"UT8805", "UT8805E"}:
             raise ValueError(f"По этому адресу найден другой прибор: {identity}")
-        # The GUI applies this device's saved profile (or defaults) after
-        # identification. Opening a transport must not change its function first.
+
         return instrument, identity
+
     except Exception:
         if instrument is not None:
             try:

@@ -48,6 +48,9 @@ def create_dac():
     from .dac.window import DacWindow
     return DacWindow()
 
+def create_internal_dac():
+    from .internal_dac.internal import InternalDacWindow
+    return InternalDacWindow()
 
 class ApplicationController:
     def __init__(self, app, auto_discovery=True, registry=None):
@@ -55,9 +58,10 @@ class ApplicationController:
         self.menu = MainMenu()
         self.lan = LanService(self.menu, auto_discovery=auto_discovery)
         self.manager = SessionManager({
-            "multimeter": self._create_debug_multimeter,
-            "power_supply": create_power_supply,
-            "converter": create_dac,
+        "multimeter": self._create_debug_multimeter,
+        "power_supply": create_power_supply,
+        "converter": create_dac,
+        "internal_dac": create_internal_dac,
         }, self.menu)
         self.recording = RecordingCoordinator(self.menu)
         self.recording.changed.connect(self._update_recording_button)
