@@ -29,6 +29,7 @@ class SessionManager(QObject):
         }
         self.closing = False
         self.extra_managers = []
+        self.finalizers = []
         self.timer = QTimer(self)
         self.timer.setInterval(100)
         self.timer.timeout.connect(self._advance_shutdown)
@@ -56,6 +57,10 @@ class SessionManager(QObject):
                 if session.window is not None:
                     # Visit every session even if another one is still busy.
                     ready = session.window.advance_shutdown()
+                    complete = ready and complete
+            if complete:
+                for finalizer in self.finalizers:
+                    ready = finalizer.advance_shutdown()
                     complete = ready and complete
             if complete:
                 # PyVISA can return the same manager to several instrument windows.

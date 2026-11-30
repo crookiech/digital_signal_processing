@@ -12,6 +12,8 @@ from PyQt6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                              QCheckBox, QFileDialog, QGridLayout, QScrollArea)
 from PyQt6.QtCore import Qt, QSettings, QTimer, QSignalBlocker
 from ..shared.driver_installers import launch_installer
+from ..shared.transport import parse_identity
+from ..shared.recording import open_measurement_log
 def create_dhcp_server(**kwargs):
     # Defer Npcap loading until LAN is requested.
     from .dhcp_server import MiniDhcpServer
@@ -57,6 +59,7 @@ class MultimeterApp(QMainWindow):
         self.setWindowTitle("UT8805E")
         self.resize(1100, 750)
         self.instrument = None
+        self.identity = ""
         self.worker = None
         self.rm = None
         self.is_connected = False
@@ -591,7 +594,8 @@ class MultimeterApp(QMainWindow):
         )
 
     def instrument_connected(self, result, resource_name):
-        self.instrument, identity = result
+        self.instrument, self.identity = result
+        identity = self.identity
         self.is_connected = True
         self.btn_connect.setText("Отключиться")
         self.set_lan_message(f"Подключён {identity} ({resource_name})")
@@ -850,7 +854,15 @@ class MultimeterApp(QMainWindow):
         event.accept()
     
     def get_device_id(self):
-        """Формирует уникальный идентификатор устройства (абонента) для LAN, COM и USB"""
+        """One profile per physical meter, independent of USB/RS232/LAN."""
+        if self.identity:
+            serial = parse_identity(self.identity)[1]
+            if serial:
+                return f"physical_{serial}"
+        return self.get_connection_profile_id()
+
+    def get_connection_profile_id(self):
+        """Fallback for instruments that do not report a serial number."""
         if self.radio_lan.isChecked():
             ip = self.ip_edit.text().strip()
             return f"LAN_{ip}" if ip else "LAN_unknown"
@@ -878,6 +890,7 @@ class MultimeterApp(QMainWindow):
     def load_device_profile(self):
         """Загружает настройки конкретного абонента (мультиметра)"""
         dev_id = self.get_device_id()
+        self._migrate_usb_profile(dev_id)
         self.settings.beginGroup(f"device_{dev_id}")
         try:
             function = self.settings.value("current_func", "VOLT:DC")
@@ -895,6 +908,32 @@ class MultimeterApp(QMainWindow):
             self.speed_combo.setCurrentText(speed if speed in ("FAST", "MED", "SLOW") else "FAST")
             self.imp_check.setChecked(high_impedance)
         self.set_function_controls(function, rng)
+
+    def _migrate_usb_profile(self, dev_id):
+        # Old USB profiles include the instrument serial in the VISA resource.
+        # A COM port or IP alone cannot prove that an old profile belongs to
+        # this meter: another device may have taken that address.
+        target = f"device_{dev_id}"
+        if not dev_id.startswith("physical_") or target in self.settings.childGroups():
+            return
+        resource = getattr(self.instrument, "resource_name", "")
+        if not isinstance(resource, str) or not resource.upper().startswith("USB"):
+            return
+        serial = parse_identity(self.identity)[1]
+        if serial.casefold() not in [part.casefold() for part in resource.split("::")]:
+            return
+        legacy = f"device_USB_{resource.replace('::', '_').replace('?', '_')}"
+        self.settings.beginGroup(legacy)
+        try:
+            values = {key: self.settings.value(key) for key in self.settings.childKeys()}
+        finally:
+            self.settings.endGroup()
+        self.settings.beginGroup(target)
+        try:
+            for key, value in values.items():
+                self.settings.setValue(key, value)
+        finally:
+            self.settings.endGroup()
 
     def save_device_profile(self):
         """Сохраняет настройки конкретного абонента (мультиметра)"""
@@ -933,18 +972,7 @@ class MultimeterApp(QMainWindow):
             
             if file_path:
                 try:
-                    # Открываем файл на дозапись/запись с кодировкой UTF-8
-                    self.log_file = open(file_path, 'w', encoding='utf-8')
-                    self.log_file_path = file_path
-                    
-                    # Записываем шапку таблицы
-                    self.log_file.write(f"{'№':>6} | {'Время':^15} | {'Значение':^20} | {'Ед. изм.':^10}\n")
-                    self.log_file.write("-" * 61 + "\n")
-                    self.log_file.flush()
-                    
-                    self.is_logging_to_file = True
-                    self.btn_toggle_log.setText("Остановить запись")
-                    self.statusBar().showMessage(f"Запись лога в файл начата: {file_path}")
+                    self.start_file_logging(file_path)
                 except Exception as e:
                     self.stop_file_logging()
                     QMessageBox.critical(self, "Ошибка", f"Не удалось создать файл лога: {e}")
@@ -952,6 +980,18 @@ class MultimeterApp(QMainWindow):
             # --- ОСТАНОВКА ЗАПИСИ ---
             self.stop_file_logging()
             QMessageBox.information(self, "Запись завершена", f"Лог успешно сохранен в файл:\n{self.log_file_path}")
+
+    def start_file_logging(self, file_path, *, prepared_file=None):
+        """Start recording to a chosen path without opening a file dialog."""
+        if self.is_logging_to_file or self.log_file is not None:
+            raise RuntimeError("Запись уже запущена. Сначала остановите текущую запись.")
+        self.log_file = (
+            prepared_file if prepared_file is not None else open_measurement_log(file_path)
+        )
+        self.log_file_path = str(file_path)
+        self.is_logging_to_file = True
+        self.btn_toggle_log.setText("Остановить запись")
+        self.statusBar().showMessage(f"Запись лога в файл начата: {file_path}")
 
     def stop_file_logging(self):
         """Безопасное закрытие файла лога"""

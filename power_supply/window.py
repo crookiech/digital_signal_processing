@@ -109,6 +109,13 @@ class PowerSupplyWindow(MainWindow):
             self._poll_pending = True
             self.sig_poll.emit()
 
+    def start_recording_polling(self):
+        if not self._connected:
+            raise RuntimeError("Источник питания не подключён.")
+        if not self.poll_timer.isActive():
+            self.poll_timer.start()
+        self._poll()
+
     def device_unavailable(self):
         self.poll_timer.stop()
         self.sig_close.emit()

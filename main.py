@@ -20,16 +20,18 @@ if not __package__:
     __package__ = package_spec.name
 
 from PyQt6.QtCore import QTimer
-from PyQt6.QtWidgets import QApplication, QMessageBox, QInputDialog
+from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox, QInputDialog
 
 from .main_menu import MainMenu
 from .shared.appearance import configure_font
 from .shared.sessions import SessionManager
+from .shared.recording import RecordingCoordinator
 from .shared.discovery import DeviceDiscovery
 from .shared.registry import DeviceRegistry
 from .shared.transport import parse_identity
 from .shared.devices import DeviceState
 from .shared.driver_setup import ensure_system_drivers
+from .lan.service import LanService
 
 
 def create_multimeter():
@@ -51,12 +53,25 @@ class ApplicationController:
     def __init__(self, app, auto_discovery=True, registry=None):
         self.app = app
         self.menu = MainMenu()
+        self.lan = LanService(self.menu, auto_discovery=auto_discovery)
         self.manager = SessionManager({
-            "multimeter": create_multimeter,
+            "multimeter": self._create_debug_multimeter,
             "power_supply": create_power_supply,
             "converter": create_dac,
         }, self.menu)
+        self.recording = RecordingCoordinator(self.menu)
+        self.recording.changed.connect(self._update_recording_button)
+        self.menu.record_button.clicked.connect(self.toggle_all_recording)
         self.menu.device_requested.connect(self.open_device)
+        self.menu.lan_requested.connect(self.show_lan)
+        self.lan.show_requested.connect(self.show_lan)
+        self.lan.error.connect(self.menu.statusBar().showMessage)
+        self.lan.restore_requested.connect(self._restore_lan)
+        self.lan.prepare_requested.connect(self._prepare_lan)
+        self.lan.discovery.snapshot.connect(self._apply_lan_snapshot)
+        self.lan.discovery.warning.connect(self.menu.statusBar().showMessage)
+        self.lan.discovery.finished.connect(self._discovery_stopped)
+        self.manager.finalizers.append(self.lan)
         self.menu.exit_requested.connect(self.shutdown)
         self.manager.shutdown_finished.connect(self.finish_shutdown)
         self.manager.shutdown_failed.connect(self.shutdown_failed)
@@ -67,6 +82,11 @@ class ApplicationController:
         self._windows = {}
         self._shutting_down = False
         self._auto_discovery = auto_discovery
+        self._restore_pending = False
+        self._network_action = None
+        self.restore_timer = QTimer(self.menu)
+        self.restore_timer.setInterval(100)
+        self.restore_timer.timeout.connect(self._advance_restore)
         self.discovery = DeviceDiscovery(self.menu)
         self.discovery.snapshot.connect(self._apply_snapshot)
         self.discovery.warning.connect(self.menu.statusBar().showMessage)
@@ -74,9 +94,139 @@ class ApplicationController:
         for device in self.registry.devices.values():
             self.menu.update_device(device)
             if device.kind and device.resource:
-                self.discovery.remember(device.resource, device.baud_rate)
+                if device.interface == "LAN":
+                    self.lan.remember(device.resource.split("::")[1])
+                else:
+                    self.discovery.remember(device.resource, device.baud_rate)
         if auto_discovery:
             self.discovery.start()
+            self.lan._update_targets()
+
+    def _create_debug_multimeter(self):
+        window = create_multimeter()
+        window.set_lan_service(self.lan)
+        window.state_changed.connect(lambda *_: self._sync_lan_owned())
+        return window
+
+    def _update_recording_button(self):
+        button = self.menu.record_button
+        button.setText(
+            "Остановить общую запись" if self.recording.active
+            else "Запись логов со всех устройств"
+        )
+        if self.recording.active:
+            button.setToolTip(f"Папка сеанса: {self.recording.path}")
+            self.menu.statusBar().showMessage(
+                f"Общая запись: файлов {self.recording.writers} · {self.recording.path}"
+            )
+        else:
+            button.setToolTip("Выбрать папку и начать общий сеанс записи подключённых приборов")
+            if self.recording.path is not None:
+                self.menu.statusBar().showMessage(
+                    f"Общая запись завершена. Файлы: {self.recording.path}"
+                )
+
+    def toggle_all_recording(self):
+        if self._shutting_down:
+            return
+        if self.recording.active:
+            errors = self.recording.stop()
+            if errors:
+                QMessageBox.warning(self.menu, "Общая запись", "\n".join(errors))
+            return
+
+        # Capture before the modal folder dialog; later connections join only
+        # the next session. Hidden windows remain owned by their sessions.
+        windows = self.recording.eligible(
+            session.window for session in tuple(self.manager.sessions.values())
+        )
+        if not windows:
+            QMessageBox.information(
+                self.menu, "Общая запись",
+                "Сначала подключите приборы через их окна. Обнаружения карточки недостаточно.",
+            )
+            return
+        directory = QFileDialog.getExistingDirectory(self.menu, "Папка для сеансов записи")
+        if not directory:
+            return
+        try:
+            result = self.recording.start(windows, directory)
+        except Exception as error:
+            QMessageBox.warning(self.menu, "Общая запись", str(error))
+            return
+        messages = []
+        if result.replaced:
+            messages.append(
+                "Локальная запись остановлена; прежние файлы сохранены:\n"
+                + "\n".join(result.replaced)
+            )
+        if result.pollers:
+            messages.append(
+                "Опрос источников питания работает. Их сохранение в файл пока не реализовано."
+            )
+        if result.errors:
+            messages.append("Не удалось запустить запись для части приборов:\n"
+                            + "\n".join(result.errors))
+        if messages:
+            messages.append(f"Папка нового сеанса: {result.path}")
+            show = QMessageBox.warning if result.errors else QMessageBox.information
+            show(self.menu, "Общая запись", "\n\n".join(messages))
+
+    def show_lan(self):
+        if self._shutting_down:
+            return
+        if self.lan.window is None:
+            from .lan.window import LanWindow
+            self.lan.window = LanWindow(self.lan)
+            self.lan.refresh_adapters()
+        self.lan.window.showNormal()
+        self.lan.window.raise_()
+        self.lan.window.activateWindow()
+
+    def _restore_lan(self):
+        self._queue_network_change(self.lan.restore_network)
+
+    def _prepare_lan(self, guid, configuration):
+        self._queue_network_change(lambda: self.lan.prepare_network(guid, configuration))
+
+    def _queue_network_change(self, action):
+        self._restore_pending = True
+        self._network_action = action
+        self.lan.discovery.stop()
+        for session in self.manager.sessions.values():
+            window = session.window
+            if (window is not None and hasattr(window, "radio_lan")
+                    and window.radio_lan.isChecked()):
+                window.device_unavailable()
+        self.restore_timer.start()
+        self._advance_restore()
+
+    def _advance_restore(self):
+        if self._shutting_down:
+            self.restore_timer.stop()
+            self._restore_pending = False
+            return
+        windows = [s.window for s in self.manager.sessions.values()
+                   if s.window is not None and hasattr(s.window, "radio_lan")
+                   and s.window.radio_lan.isChecked()]
+        if self.lan.operation is not None or self.lan.discovery.isRunning() or any(
+            window.operation is not None or window.is_connected for window in windows
+        ):
+            return
+        self.restore_timer.stop()
+        self._restore_pending = False
+        action, self._network_action = self._network_action, None
+        action()
+
+    def _sync_lan_owned(self):
+        self.lan.discovery.set_owned({
+            window.get_resource_name(): window.identity
+            for session in self.manager.sessions.values()
+            if (window := session.window) is not None
+            and getattr(window, "is_connected", False)
+            and hasattr(window, "radio_lan")
+            and window.radio_lan.isChecked()
+        })
 
     def open_device(self, key):
         try:
@@ -110,18 +260,39 @@ class ApplicationController:
                 window.bound_device = device
                 if kind == "power_supply":
                     window.refresh_ports()
+                else:
+                    window.refresh_bound_device()
         except Exception as exc:
             QMessageBox.critical(self.menu, "Не удалось открыть прибор", str(exc))
 
     def _apply_snapshot(self, entries):
         if not self._shutting_down:
-            self.registry.apply_snapshot(entries)
+            self.registry.apply_snapshot(entries, interfaces={"USB", "RS"})
+
+    def _apply_lan_snapshot(self, entries):
+        if (not self._shutting_down and not self._restore_pending
+                and not self.lan.network_pending and not self.lan.restoring):
+            # A queued scan may predate a successful connection. The session's
+            # own polling/health check is authoritative while it owns the port.
+            entries = {entry["resource"]: entry for entry in entries}
+            for session in self.manager.sessions.values():
+                window = session.window
+                if (window is not None and getattr(window, "is_connected", False)
+                        and hasattr(window, "radio_lan")
+                        and window.radio_lan.isChecked()):
+                    resource = window.get_resource_name()
+                    entries[resource] = {
+                        "resource": resource, "interface": "LAN",
+                        "identity": window.identity, "reachable": True,
+                    }
+            self.registry.apply_snapshot(entries.values(), interfaces={"LAN"})
 
     def _create_window(self, key, kind):
         device = self.registry.devices[key]
         if kind == "multimeter":
             from .multimeter.window import MultimeterWindow
             window = MultimeterWindow(device)
+            window.set_lan_service(self.lan)
         else:
             from .power_supply.window import PowerSupplyWindow
             window = PowerSupplyWindow(device)
@@ -188,8 +359,12 @@ class ApplicationController:
             window.bound_device = device
         window.setWindowTitle(device.name)
         if connected:
-            baud = int(window.baud_combo.currentText())
-            self.discovery.remember(device.resource, baud)
+            if device.interface == "LAN":
+                self.lan.remember(device.resource.split("::")[1])
+            else:
+                baud = int(window.baud_combo.currentText())
+                self.discovery.remember(device.resource, baud)
+        self._sync_lan_owned()
 
     def _connection_lost(self, key):
         if key not in self.registry.devices:
@@ -206,17 +381,23 @@ class ApplicationController:
         if self._shutting_down:
             return
         self._shutting_down = True
+        self.recording.stop()
+        self.restore_timer.stop()
         self.menu.setEnabled(False)
         self.menu.statusBar().showMessage("Завершение работы приборов…")
         self.discovery.stop()
-        if not self.discovery.isRunning():
-            self._discovery_stopped()
+        self.lan.begin_shutdown()
+        self._discovery_stopped()
 
     def _discovery_stopped(self):
-        if self._shutting_down:
+        if (self._shutting_down and not self.discovery.isRunning()
+                and not self.lan.discovery.isRunning()):
             if self.discovery.manager is not None:
                 self.manager.extra_managers.append(self.discovery.manager)
                 self.discovery.manager = None
+            if self.lan.discovery.manager is not None:
+                self.manager.extra_managers.append(self.lan.discovery.manager)
+                self.lan.discovery.manager = None
             self.manager.shutdown()
 
     def finish_shutdown(self):
@@ -226,6 +407,7 @@ class ApplicationController:
 
     def shutdown_failed(self, message):
         self._shutting_down = False
+        self.lan.cancel_shutdown()
         self.menu.setEnabled(True)
         if self._auto_discovery and not self.discovery.isRunning():
             self.discovery.resume()

@@ -1,6 +1,6 @@
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
-from PyQt6.QtWidgets import QComboBox, QMessageBox
-from ..shared.transport import claims, open_meter, parse_identity, port_label
+from PyQt6.QtWidgets import QComboBox, QLabel, QMessageBox
+from ..shared.transport import claims, open_meter, port_label
 
 from .main_window import MultimeterApp
 
@@ -11,6 +11,7 @@ class MultimeterWindow(MultimeterApp):
 
     def __init__(self, device=None):
         self.bound_device = device
+        self.lan_service = None
         self.identity = ""
         self._claimed_resource = ""
         self._unavailable = False
@@ -30,6 +31,9 @@ class MultimeterWindow(MultimeterApp):
             self.serial_group.layout().addRow("Бод:", self.baud_combo)
             if device.interface == "RS":
                 self.radio_rs232.setChecked(True)
+            elif device.interface == "LAN":
+                self.radio_lan.setChecked(True)
+                self.ip_edit.setText(device.resource.split("::")[1])
             else:
                 self.radio_usb.setChecked(True)
             self.refresh_com_ports()
@@ -40,9 +44,62 @@ class MultimeterWindow(MultimeterApp):
         if device is not None:
             self.health_timer.start()
 
+    def init_ui(self):
+        super().init_ui()
+        self.connection_address = QLabel()
+        self.connection_address.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        layout = self.btn_connect.parentWidget().layout()
+        layout.insertWidget(layout.indexOf(self.btn_connect), self.connection_address)
+        self._update_connection_summary()
+
+    def _update_connection_summary(self):
+        if not hasattr(self, "connection_address"):
+            return
+        compact = self.bound_device is not None and self.bound_device.interface == "LAN"
+        for radio in (self.radio_usb, self.radio_lan, self.radio_rs232):
+            radio.setVisible(not compact)
+        self.lan_group.setVisible(self.radio_lan.isChecked() and not compact)
+        self.connection_address.setVisible(compact)
+        if compact:
+            fields = self.bound_device.resource.split("::")
+            address = fields[1] if len(fields) > 1 else "—"
+            self.connection_address.setText(f"LAN · IP: {address}")
+
+    def update_interface_fields(self):
+        super().update_interface_fields()
+        self._update_connection_summary()
+
     def refresh_adapters(self):
-        if self.bound_device is None:
+        if self.bound_device is None and self.lan_service is None:
             super().refresh_adapters()
+
+    def set_lan_service(self, service):
+        self.lan_service = service
+        form = self.lan_group.layout()
+        # Keep only the device address and a link to the application-owned LAN
+        # settings. No instrument window owns or restores the shared Ethernet.
+        for row in range(form.rowCount()):
+            form.setRowVisible(row, False)
+        form.setRowVisible(self.ip_edit, True)
+        form.setRowVisible(self.btn_start_dhcp, True)
+        form.setRowVisible(self.lan_state, True)
+        self.btn_start_dhcp.setText("Общие настройки LAN")
+        self.lan_state.setText("DHCP и Ethernet настраиваются в общем окне LAN.")
+        self.update_controls()
+
+    def toggle_dhcp_server(self):
+        if self.lan_service is not None:
+            self.lan_service.show_requested.emit()
+        else:
+            super().toggle_dhcp_server()
+
+    def restore_lan(self):
+        if self.lan_service is not None:
+            self.lan_service.restore()
+        else:
+            super().restore_lan()
 
     def refresh_com_ports(self):
         if self.bound_device is None:
@@ -50,37 +107,59 @@ class MultimeterWindow(MultimeterApp):
         self.combo_com.clear()
         self.combo_com.addItem(port_label(self.bound_device.resource))
 
+    def refresh_bound_device(self):
+        if self.bound_device is None or self.is_connected:
+            return
+        interface = self.bound_device.interface
+        radio = {"LAN": self.radio_lan, "RS": self.radio_rs232}.get(interface, self.radio_usb)
+        radio.setChecked(True)
+        self.refresh_com_ports()
+        self.update_controls()
+
     def update_controls(self):
         super().update_controls()
+        if self.lan_service is not None:
+            self.btn_start_dhcp.setEnabled(not self.lan_service.shutting_down)
         if self.bound_device is not None:
             for widget in (self.radio_usb, self.radio_lan, self.radio_rs232,
                            self.combo_com, self.btn_refresh_com):
                 widget.setEnabled(False)
             if hasattr(self, "baud_combo"):
                 self.baud_combo.setEnabled(
-                    not self.is_connected and self.operation is None
+                    self.bound_device.interface == "RS"
+                    and not self.is_connected and self.operation is None
                 )
+            if self.bound_device.interface == "LAN":
+                fields = self.bound_device.resource.split("::")
+                self.ip_edit.setText(fields[1] if len(fields) > 1 else "")
+                self.ip_edit.setEnabled(False)
+        self._update_connection_summary()
 
     def get_resource_name(self):
         if self.bound_device is not None:
             return self.bound_device.resource
         return super().get_resource_name()
 
-    def get_device_id(self):
+    def get_connection_profile_id(self):
         if self.bound_device is not None:
-            # Stable serial-based profile, with a retained card ID as fallback.
-            serial = parse_identity(self.identity)[1] if self.identity else ""
-            return f"physical_{serial or self.bound_device.key}"
-        return super().get_device_id()
+            return f"physical_{self.bound_device.key}"
+        return super().get_connection_profile_id()
 
     def toggle_connection(self):
+        if (not self.is_connected and self.radio_lan.isChecked()
+                and self.lan_service is not None and (
+                    self.lan_service.network_pending or self.lan_service.restoring
+                    or self.lan_service.shutting_down)):
+            self.statusBar().showMessage("Дождитесь завершения настройки Ethernet.")
+            return
         if self.bound_device is None:
-            if not self.is_connected and not self.radio_lan.isChecked():
+            if not self.is_connected:
                 resource = self.get_resource_name()
                 if resource and not claims.acquire(resource, self):
                     QMessageBox.information(self, "Подключение", "Порт занят другим окном.")
                     return
                 self._claimed_resource = resource or ""
+                self._unavailable = False
             return super().toggle_connection()
         if self.is_connected:
             self.disconnect_instrument()
@@ -135,6 +214,16 @@ class MultimeterWindow(MultimeterApp):
             self.is_connected and self.is_logging_to_file, (),
         )
 
+    def start_recording_polling(self):
+        if not self.is_connected:
+            raise RuntimeError("Мультиметр не подключён.")
+        if self.worker is None:
+            self.start_measurement()
+
+    def start_file_logging(self, file_path, *, prepared_file=None):
+        super().start_file_logging(file_path, prepared_file=prepared_file)
+        self._publish_state()
+
     def toggle_logging_to_file(self):
         super().toggle_logging_to_file()
         self._publish_state()
@@ -146,7 +235,7 @@ class MultimeterWindow(MultimeterApp):
     def disconnect_instrument(self):
         self._disconnecting = True
         try:
-            if self.bound_device is not None:
+            if self.bound_device is not None or self.radio_lan.isChecked():
                 self.stop_file_logging()
             super().disconnect_instrument()
         finally:
@@ -220,7 +309,7 @@ class MultimeterWindow(MultimeterApp):
             raise RuntimeError(f"Не удалось восстановить Ethernet:\n{message}")
         if self.operation is not None:
             return False
-        if self.lan_configurator.has_backup():
+        if self.lan_service is None and self.lan_configurator.has_backup():
             if self._restoring_for_exit:
                 self._restoring_for_exit = False
                 raise RuntimeError("Исходные настройки Ethernet пока не восстановлены.")

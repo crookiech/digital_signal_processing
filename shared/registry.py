@@ -92,7 +92,9 @@ class DeviceRegistry(QObject):
         device.identity = identity
         self.save()
 
-    def apply_snapshot(self, entries):
+    def apply_snapshot(self, entries, interfaces=None):
+        if interfaces == {"LAN"}:
+            return self._apply_lan_snapshot(entries)
         seen = set()
         for entry in entries:
             resource = canonical_resource(entry["resource"])
@@ -106,6 +108,17 @@ class DeviceRegistry(QObject):
                         self.removed.emit(device.key)
                 continue
             identity = entry.get("identity", "")
+            if identity:
+                try:
+                    kind, serial = parse_identity(identity)
+                    if any(
+                        serial and d.kind == kind and d.serial_number == serial
+                        and d.resource != resource and d.state != DeviceState.DISCONNECTED
+                        for d in self.devices.values()
+                    ):
+                        continue
+                except ValueError:
+                    pass
             device = self.find_resource(resource)
             # USB serial identity lets a retained card follow a changed VISA address.
             if device is None and identity:
@@ -141,8 +154,64 @@ class DeviceRegistry(QObject):
             seen.add(device.key)
             self.changed.emit(device)
         for device in list(self.devices.values()):
-            if device.key not in seen and device.present:
+            if (device.key not in seen and device.present
+                    and (interfaces is None or device.interface in interfaces)):
                 device.present = False
+                device.state = DeviceState.DISCONNECTED
+                self.disappeared.emit(device.key)
+                self.changed.emit(device)
+        self.save()
+
+    def _apply_lan_snapshot(self, entries):
+        seen = set()
+        for entry in entries:
+            resource = canonical_resource(entry["resource"])
+            device = self.find_resource(resource)
+            identity = entry.get("identity", "")
+            if not identity:
+                # A claimed port may be in the middle of connecting. Retain its
+                # existing card until the session or a real probe reports loss.
+                if "reachable" not in entry and device is not None and device.present:
+                    seen.add(device.key)
+                continue
+            try:
+                kind, serial = parse_identity(identity)
+            except ValueError:
+                continue
+            if kind != "multimeter" or entry.get("reachable") is False:
+                continue
+            target = next((d for d in self.devices.values()
+                           if serial and d.kind == kind and d.serial_number == serial), None)
+            if target is not None:
+                if target.resource != resource and (
+                    target.state != DeviceState.DISCONNECTED
+                    or (target.interface != "LAN" and target.present)
+                ):
+                    continue
+                device = target
+            elif device is not None and device.serial_number and device.serial_number != serial:
+                if device.state != DeviceState.DISCONNECTED:
+                    continue
+                device.present = False
+                device.resource = ""
+                self.disappeared.emit(device.key)
+                self.changed.emit(device)
+                device = None
+            if device is None:
+                device = Device(uuid4().hex, "Мультиметр", state=DeviceState.DISCONNECTED)
+                self.devices[device.key] = device
+            device.resource = resource
+            device.interface = "LAN"
+            device.present = True
+            device.reachable = True
+            if device.state == DeviceState.DISCONNECTED:
+                self.identify(device, identity)
+            seen.add(device.key)
+            self.changed.emit(device)
+        for device in list(self.devices.values()):
+            if device.interface == "LAN" and device.present and device.key not in seen:
+                device.present = False
+                device.reachable = False
                 device.state = DeviceState.DISCONNECTED
                 self.disappeared.emit(device.key)
                 self.changed.emit(device)

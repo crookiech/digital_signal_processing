@@ -39,6 +39,8 @@ class Device:
             title = f"{title} {self.interface}"
         if self.serial_number:
             title += f"\nS/N: {self.serial_number}"
+        if self.interface == "LAN" and self.resource:
+            title += f"\nLAN · {self.resource.split('::')[1]}"
         if self.channel_values and self.state != DeviceState.DISCONNECTED:
             channels = [
                 f"CH{channel}: U = {voltage:.2f} В  I = {current:.3f} А"

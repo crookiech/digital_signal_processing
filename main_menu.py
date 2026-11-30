@@ -104,6 +104,7 @@ class DeviceList(QScrollArea):
 
 class MainMenu(QMainWindow):
     device_requested = pyqtSignal(str)
+    lan_requested = pyqtSignal()
     exit_requested = pyqtSignal()
 
     def __init__(self, show_previews=False):
@@ -130,6 +131,13 @@ class MainMenu(QMainWindow):
             QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
                 background: transparent;
             }
+            QPushButton#lanSetup {
+                color: #007da8; background: white; border: 2px solid #00a9df;
+                border-radius: 8px; font-size: 16px; padding: 4px 10px;
+            }
+            QPushButton#lanSetup:hover { background: #e8f7fd; }
+            QPushButton#lanSetup:pressed { background: #cdeefa; }
+            QPushButton#lanSetup:focus { border-color: #007da8; }
             QPushButton#recordAll {
                 color: #ee303c; background: white; border: 2px solid #ee303c;
                 border-radius: 14px; font-size: 23px; padding: 12px 22px;
@@ -155,6 +163,16 @@ class MainMenu(QMainWindow):
             title.setAlignment(Qt.AlignmentFlag.AlignCenter)
             title.setFixedHeight(76)
             column.addWidget(title)
+            if device.key == "multimeter":
+                self.lan_button = QPushButton("Настроить LAN")
+                self.lan_button.setObjectName("lanSetup")
+                self.lan_button.setCursor(Qt.CursorShape.PointingHandCursor)
+                self.lan_button.setMinimumHeight(34)
+                self.lan_button.clicked.connect(self.lan_requested)
+                column.addWidget(self.lan_button)
+            else:
+                # Align device lists beneath the shared LAN control.
+                column.addSpacing(48)
             panel = DeviceList()
             panel.setObjectName("deviceColumn")
             panel.setWidgetResizable(True)
@@ -191,10 +209,14 @@ class MainMenu(QMainWindow):
         content.addLayout(columns, 1)
         self.record_button = QPushButton("Запись логов со всех устройств")
         self.record_button.setObjectName("recordAll")
-        self.record_button.setToolTip("Запись логов будет добавлена позже")
+        self.record_button.setToolTip("Выбрать папку и начать общий сеанс записи подключённых приборов")
         content.addWidget(self.record_button, alignment=Qt.AlignmentFlag.AlignHCenter)
 
     def update_device(self, device):
+        if device.interface == "LAN" and (
+                not device.present or device.reachable is False):
+            self.remove_device(device.key)
+            return
         if (device.interface == "RS"
                 and device.state == DeviceState.DISCONNECTED
                 and (not device.kind or not device.present or device.reachable is not True)):

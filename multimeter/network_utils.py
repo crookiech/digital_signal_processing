@@ -117,6 +117,14 @@ def _make_plan(adapter, interface, change):
             if str(IPv4Address(int(network.network_address) + offset)) not in excluded]
     if not free:
         raise ValueError("В подсети нет свободного места для пула DHCP.")
+    # A displayed pool is a contiguous range. Do not span the PC or gateway
+    # merely because individual excluded addresses were removed from a list.
+    runs = []
+    for address in free:
+        if not runs or int(IPv4Address(address)) != int(IPv4Address(runs[-1][-1])) + 1:
+            runs.append([])
+        runs[-1].append(address)
+    free = max(runs, key=len)
     return {
         "adapter": adapter, "server_ip": str(interface.ip),
         "mask": str(network.netmask), "pool_start": free[0], "pool_end": free[-1],
@@ -124,6 +132,43 @@ def _make_plan(adapter, interface, change):
                          if IPv4Address(gw) in network), ""),
         "change": change,
     }
+
+
+def build_configured_plan(selected, adapters, configuration):
+    """Validate user addressing before changing a physical adapter."""
+    if not selected["ethernet"] or not selected["connected"]:
+        raise ValueError("Выберите физический Ethernet с подключённым кабелем.")
+    interface = IPv4Interface(f"{configuration['server_ip']}/{configuration['mask']}")
+    network = interface.network
+    if (interface.ip.is_loopback or interface.ip.is_multicast
+            or interface.ip.is_unspecified or interface.ip.is_link_local
+            or network.prefixlen > 29
+            or interface.ip in {network.network_address, network.broadcast_address}):
+        raise ValueError("Некорректные IP компьютера или маска подсети.")
+    for adapter in adapters:
+        if adapter["guid"] == selected["guid"]:
+            continue
+        if any(network.overlaps(IPv4Interface(f"{a['ip']}/{a['mask']}").network)
+               for a in adapter["addresses"]):
+            raise ValueError("Подсеть пересекается с другим адаптером ПК.")
+    start = IPv4Address(configuration["pool_start"])
+    end = IPv4Address(configuration["pool_end"])
+    if (start not in network or end not in network or int(start) > int(end)
+            or start == network.network_address or end == network.broadcast_address
+            or int(start) <= int(interface.ip) <= int(end)):
+        raise ValueError("Пул DHCP должен быть в подсети и не содержать IP ПК или служебные адреса.")
+    change = not any(
+        IPv4Interface(f"{a['ip']}/{a['mask']}") == interface
+        for a in selected["addresses"]
+    )
+    if change and selected["gateways"]:
+        raise ValueError("У Ethernet есть шлюз. Для настройки выберите отдельный адаптер приборов.")
+    plan = _make_plan(selected, interface, change)
+    if any(int(start) <= int(IPv4Address(gateway)) <= int(end)
+           for gateway in selected["gateways"] if IPv4Address(gateway) in network):
+        raise ValueError("Пул DHCP не должен содержать адрес шлюза.")
+    plan.update(pool_start=str(start), pool_end=str(end))
+    return plan
 
 
 def _netsh(arguments):
@@ -152,14 +197,15 @@ class LanConfigurator:
         temporary.write_text(json.dumps(adapter, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(temporary, self.backup_path)
 
-    def prepare(self, guid):
+    def prepare(self, guid, configuration=None):
         adapters = list_adapters()
         selected = next((a for a in adapters if a["guid"] == guid), None)
         if selected is None:
             raise ValueError("Выбранный адаптер отключён или удалён.")
         if self.has_backup():
             raise ValueError("Сначала восстановите предыдущие настройки Ethernet.")
-        plan = build_lan_plan(selected, adapters)
+        plan = (build_configured_plan(selected, adapters, configuration)
+                if configuration is not None else build_lan_plan(selected, adapters))
         if not plan["change"]:
             return plan
         # Persist before the first mutation, so a crash cannot lose the original.

@@ -20,7 +20,7 @@ class OperationWorker(QThread):
             self.succeeded.emit(result)
 
 
-def prepare_lan(configurator, guid):
+def prepare_lan(configurator, guid, configuration=None):
     from scapy.all import conf
     from scapy.arch.windows import get_windows_if_list
 
@@ -42,7 +42,8 @@ def prepare_lan(configurator, guid):
     if interface is None:
         raise RuntimeError("Npcap не видит выбранный Ethernet. Обновите адаптеры.")
         
-    plan = configurator.prepare(guid)
+    plan = (configurator.prepare(guid, configuration) if configuration is not None
+            else configurator.prepare(guid))
     plan["capture_interface"] = interface.get("network_name") or rf"\Device\NPF_{guid}"
     return plan
 
@@ -65,10 +66,8 @@ def open_instrument(resource_manager, resource_name, require_ut8805e=False):
         model = fields[1] if len(fields) > 1 else ""
         if require_ut8805e and model not in {"UT8805", "UT8805E"}:
             raise ValueError(f"По этому адресу найден другой прибор: {identity}")
-        # No measurement configuration is sent until identity has been checked.
-        instrument.write("CONF:VOLT:DC")
-        instrument.write("VOLT:DC:RANG:AUTO ON")
-        instrument.write("VOLT:DC:IMP:AUTO ON")
+        # The GUI applies this device's saved profile (or defaults) after
+        # identification. Opening a transport must not change its function first.
         return instrument, identity
     except Exception:
         if instrument is not None:
