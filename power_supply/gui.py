@@ -195,6 +195,9 @@ class MainWindow(QMainWindow):
         )
         self.device_state.baud = self.baud_combo.currentData() or 0
         self._initialize_editors = ok
+        self.btn_connect.blockSignals(True)
+        self.btn_connect.setChecked(ok)
+        self.btn_connect.blockSignals(False)
         if ok:
             self._connected = True
             self._set_status("connected")

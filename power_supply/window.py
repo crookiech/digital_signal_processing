@@ -33,9 +33,10 @@ class PowerSupplyWindow(MainWindow):
         self.thread.finished.connect(self.worker.deleteLater)
         self.worker.identity_received.connect(self._identity_received)
         self.worker.state_received.connect(self._state_received)
+        self.worker.parameter_received.connect(self._parameter_received)
         self.worker.poll_finished.connect(self._poll_finished)
         self.worker.connection_lost.connect(self.connection_lost)
-        self.sig_poll.connect(self.worker.poll_state)
+        self.sig_poll.connect(self.worker.start_poll)
         self.poll_timer.setInterval(1500)
         self.poll_timer.timeout.connect(self._poll)
         if device is not None:
@@ -62,11 +63,22 @@ class PowerSupplyWindow(MainWindow):
                 self.btn_connect.blockSignals(True)
                 self.btn_connect.setChecked(False)
                 self.btn_connect.blockSignals(False)
-                self.append_log("Порт занят другим окном или поиском USB. Повторите подключение.")
+                message = "Порт занят другим окном или поиском USB. Повторите подключение."
+                self._set_status("disconnected", message)
+                self.append_log(message)
                 return
             self._claimed_resource = resource or ""
             self.btn_connect.setEnabled(False)
+            self._set_status("disconnected", "Подключение…")
+        else:
+            self.btn_connect.setEnabled(False)
+            self._set_status("disconnected", "Отключение…")
         super().on_connect_toggled(checked)
+
+    def on_error(self, message):
+        super().on_error(message)
+        if not self._connected:
+            self._set_status("disconnected", message)
 
     def on_connected(self, ok, port):
         super().on_connected(ok, port)
@@ -103,6 +115,19 @@ class PowerSupplyWindow(MainWindow):
 
     def _poll_finished(self):
         self._poll_pending = False
+
+    def _parameter_received(self, channel, command, value):
+        if not self._connected:
+            return
+        values = []
+        for ch, voltage, current in self.channel_values:
+            if ch == channel:
+                if command == "VOLTage":
+                    voltage = value
+                else:
+                    current = value
+            values.append((ch, voltage, current))
+        self._state_received(self.output_enabled, values)
 
     def _poll(self):
         if self._connected and not self._poll_pending and not self._shutdown_started:

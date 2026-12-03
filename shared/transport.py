@@ -35,8 +35,21 @@ def configure_transport(instrument, resource, baud=9600):
     resource = canonical_resource(resource)
     instrument.timeout = 1500
     instrument.write_termination = "\n"
+    # Read UDP3305C (314B:7300) replies to LF instead of relying on USBTMC EOM.
+    # Keep message-boundary reads for other USB instruments, including meters.
+    fields = resource.split("::")
+    usb_supply = False
+    if resource.upper().startswith("USB") and len(fields) >= 5:
+        try:
+            usb_supply = (int(fields[1], 0), int(fields[2], 0)) == (0x314B, 0x7300)
+        except ValueError:
+            pass
+    if usb_supply:
+        instrument.timeout = 2000
+        instrument.query_delay = 0.2
     instrument.read_termination = (
-        None if resource.startswith("USB") and resource.endswith("::INSTR") else "\n"
+        None if resource.upper().startswith("USB")
+        and resource.upper().endswith("::INSTR") and not usb_supply else "\n"
     )
     if resource.startswith("ASRL"):
         instrument.baud_rate = int(baud)

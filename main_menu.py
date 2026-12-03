@@ -213,6 +213,9 @@ class MainMenu(QMainWindow):
         content.addWidget(self.record_button, alignment=Qt.AlignmentFlag.AlignHCenter)
 
     def update_device(self, device):
+        if device.kind == "power_supply" and not device.present:
+            self.remove_device(device.key)
+            return
         if device.interface == "LAN" and (
                 not device.present or device.reachable is False):
             self.remove_device(device.key)

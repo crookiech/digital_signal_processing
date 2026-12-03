@@ -54,6 +54,9 @@ QComboBox {
 
 QPlainTextEdit {
     background-color: #ffffff;
+    color: #202020;
+    selection-background-color: #2563eb;
+    selection-color: #ffffff;
     border: 1px solid #d0d0d0;
     border-radius: 4px;
 }

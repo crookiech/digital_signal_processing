@@ -184,7 +184,10 @@ class LanWindow(QMainWindow):
         self.status.setText(service.status)
         rows = [(ip, mac, "DHCP приложения") for mac, ip in sorted(service.leases.items())]
         rows += [(ip, "—", "Указан вручную") for ip in sorted(service.manual_targets)
-                 if ip not in service.leases.values()]
+                 if ip not in service.leases.values() and ip in service.recognized_targets]
+        displayed = {row[0] for row in rows}
+        rows += [(ip, "—", "Найден в сети") for ip in sorted(service._observed_targets)
+                 if ip not in displayed and ip in service.recognized_targets]
         self.clients.setRowCount(len(rows))
         for row, values in enumerate(rows):
             for column, value in enumerate(values):

@@ -1,8 +1,11 @@
 """One DHCP server and Ethernet configuration for the entire application."""
 
+import hashlib
+import json
 from ipaddress import IPv4Address, IPv4Interface
+from pathlib import Path
 
-from PyQt6.QtCore import QObject, QSettings, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, QSettings, QStandardPaths, QTimer, pyqtSignal
 
 from ..multimeter.lan_workers import OperationWorker, prepare_lan
 from ..multimeter.network_utils import LanConfigurator, list_adapters
@@ -43,6 +46,7 @@ class LanService(QObject):
         self.server = None
         self.leases = {}
         self._lease_targets = set()
+        self._observed_targets = set()
         self._known_targets = set()
         self.manual_targets = set()
         for address in self.settings.value("lan/manual_ips", [], type=list):
@@ -60,6 +64,7 @@ class LanService(QObject):
         self.network_pending = False
         self.restoring = False
         self.probes = {}
+        self.recognized_targets = set()
         self._manual_check = None
         self._manual_adapter = None
         self.timer = QTimer(self)
@@ -128,6 +133,10 @@ class LanService(QObject):
     def _probe_results(self, entries):
         for entry in entries:
             address = entry["resource"].split("::")[1]
+            if entry.get("identity") and entry.get("reachable") is not False:
+                self.recognized_targets.add(address)
+            elif entry.get("reachable") is False:
+                self.recognized_targets.discard(address)
             if "reachable" not in entry:
                 status = "Порт занят окном прибора"
             elif entry["reachable"]:
@@ -175,11 +184,13 @@ class LanService(QObject):
         self.adapters = [item for item in self.all_adapters if item["ethernet"]]
 
     def _update_targets(self):
-        self.discovery.set_targets(self.manual_targets | self._known_targets | self._lease_targets)
+        targets = (self.manual_targets | self._known_targets | self._lease_targets
+                   | self._observed_targets)
+        self.discovery.set_targets(targets)
         if (self.auto_discovery and not self.shutting_down and not self.network_pending
                 and not self.restoring
                 and not self.discovery.isRunning()
-                and (self.manual_targets or self._known_targets or self._lease_targets)):
+                and targets):
             self.discovery.resume()
 
     def start(self, guid, configuration):
@@ -237,15 +248,22 @@ class LanService(QObject):
         if self.shutting_down:
             return
         try:
+            scope = [plan[key] for key in
+                     ("capture_interface", "server_ip", "mask", "pool_start", "pool_end")]
+            database = hashlib.sha256(json.dumps(scope).encode("utf-8")).hexdigest()
+            lease_file = (Path(QStandardPaths.writableLocation(
+                QStandardPaths.StandardLocation.GenericDataLocation))
+                / "MyLab" / "MeasurementSystem" / "dhcp" / f"{database}.json")
             self.server = create_server(**{
                 "interface": plan["capture_interface"],
                 **{key: plan[key] for key in (
                     "pool_start", "pool_end", "gateway", "server_ip"
                 )},
                 "subnet_mask": plan["mask"],
+                "lease_file": lease_file,
             })
             self.server.start()
-            self.status = "DHCP запускается. На мультиметрах включите DHCP и нажмите Apply."
+            self.status = "DHCP запускается. Поиск включённых приборов выполняется автоматически."
             self.timer.start()
         except Exception as exc:
             self.server = None
@@ -264,7 +282,11 @@ class LanService(QObject):
             # Keep probing issued IPs after lease release/expiry: lease lifetime
             # is not a measure of reachability or instrument connection state.
             self._lease_targets.update(self.leases.values())
-            self.status = f"DHCP работает · IP ПК: {self.plan['server_ip']} · клиентов: {len(self.leases)}"
+            self._observed_targets = set(self.server.get_observed_addresses())
+            found = len(self.recognized_targets & (
+                self._lease_targets | self._observed_targets))
+            self.status = (f"DHCP работает · IP ПК: {self.plan['server_ip']} "
+                           f"· аренд: {len(self.leases)} · мультиметров найдено: {found}")
             self._update_targets()
             self.changed.emit()
 
@@ -309,6 +331,7 @@ class LanService(QObject):
             self.plan = None
             self.leases = {}
             self._lease_targets.clear()
+            self._observed_targets.clear()
             self.status = "Исходные настройки Ethernet восстановлены."
             self._update_targets()
 

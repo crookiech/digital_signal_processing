@@ -3,7 +3,7 @@ import math
 import logging
 from time import sleep
 from contextlib import contextmanager
-from PyQt6.QtCore import QObject, pyqtSignal
+from PyQt6.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
 from ..shared.transport import canonical_resource, configure_transport, parse_identity
 
 logger = logging.getLogger(__name__)
@@ -25,6 +25,7 @@ class SerialWorker(QObject):
     connection_lost = pyqtSignal(str) 
     identity_received = pyqtSignal(str)
     state_received = pyqtSignal(bool, object)
+    parameter_received = pyqtSignal(int, str, float)
     poll_finished = pyqtSignal()
 
     def __init__(self):
@@ -32,6 +33,10 @@ class SerialWorker(QObject):
         self.rm = None
         self.instr = None
         self._running = False
+        self._poll_steps = None
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setSingleShot(True)
+        self._poll_timer.timeout.connect(self._advance_poll)
 
     def _get_rm(self):
         if self.rm is None:
@@ -45,7 +50,8 @@ class SerialWorker(QObject):
         try:
             rm = self._get_rm()
             if self.instr is not None:
-                self.close_port()
+                # Retain the window's port claim while replacing its session.
+                self.close_port(notify=False)
             port = canonical_resource(port)
             self.instr = rm.open_resource(port, open_timeout=1500)
 
@@ -68,6 +74,9 @@ class SerialWorker(QObject):
                             pass
 
             configure_transport(self.instr, port, baud or 9600)
+            # Clear only when opening a session. Clearing before a readback can
+            # cancel the setting command that the device has not processed yet.
+            self.instr.clear()
             identity = self._exchange("*IDN?")
             if parse_identity(identity)[0] != "power_supply":
                 raise ValueError(f"Это не UDP3305C: {identity}")
@@ -80,7 +89,8 @@ class SerialWorker(QObject):
             self.close_port()
             self.error_occurred.emit(f"не удалось подключиться к {port}: {e}")
 
-    def close_port(self):
+    def close_port(self, notify=True):
+        self._cancel_poll()
         self._running = False
         port = ""
         if self.instr is not None:
@@ -93,7 +103,8 @@ class SerialWorker(QObject):
             except Exception:
                 pass
         self.instr = None
-        self.connected.emit(False, port)
+        if notify:
+            self.connected.emit(False, port)
 
     def _lost(self, message):
         self.error_occurred.emit(message)
@@ -103,7 +114,6 @@ class SerialWorker(QObject):
     def _exchange(self, cmd: str) -> str:
         """One complete request in the instrument worker thread."""
         logger.debug("[QUERY] %s", cmd)
-        self.instr.clear()
         self.instr.write(cmd)
         sleep(0.2)
         response = self.instr.read().strip()
@@ -127,6 +137,7 @@ class SerialWorker(QObject):
             return False
         try:
             self.instr.write(cmd)
+            sleep(0.2)
             return True
         except Exception as e:
             self._exchange_error(f"Ошибка записи '{cmd}': {e}", e)
@@ -175,12 +186,21 @@ class SerialWorker(QObject):
         if self.instr is None:
             self.error_occurred.emit("нет подключения")
             return
+        self._cancel_poll()
         try:
             self.instr.write(f"CH{ch}:{command} {value:.3f}")
+            sleep(0.2)
+            if ch == 3 and command == "CURRent":
+                with self._select_channel3():
+                    confirmed = float(self._exchange("CURRent?"))
+            else:
+                confirmed = float(self._exchange(f"CH{ch}:{command}?"))
+            if not math.isfinite(confirmed) or not 0 <= confirmed <= maximum:
+                raise ValueError("Некорректное подтверждение параметра источника.")
         except Exception as exc:
-            self._exchange_error(f"Ошибка записи {command} CH{ch}: {exc}", exc)
+            self._exchange_error(f"Не удалось подтвердить {command} CH{ch}: {exc}", exc)
             return
-        self.poll_state()
+        self.parameter_received.emit(ch, command, confirmed)
 
     def set_voltage(self, ch: int, v: float):
         self._set_channel_value(ch, "VOLTage", v)
@@ -189,21 +209,34 @@ class SerialWorker(QObject):
         self._set_channel_value(ch, "CURRent", i)
 
     def set_output(self, on: bool):
+        self._cancel_poll()
         if self._write(f"OUTPUT {'ON' if on else 'OFF'}"):
             self.poll_state()
 
     def _read_state(self):
+        steps = self._read_state_steps()
+        while True:
+            try:
+                next(steps)
+            except StopIteration as completed:
+                return completed.value
+
+    def _read_state_steps(self):
         # UDP3000 Programming Manual: SYSTem:STATus?, bit 4 = output enabled.
         status = self._exchange("SYSTem:STATus?")
         value = int(status, 16)
+        yield
         channels = []
         for channel in (1, 2):
             voltage = float(self._exchange(f"CH{channel}:VOLTage?"))
+            yield
             current = float(self._exchange(f"CH{channel}:CURRent?"))
             if not all(math.isfinite(v) and v >= 0 for v in (voltage, current)):
                 raise ValueError("Некорректные заданные U/I канала.")
             channels.append((channel, voltage, current))
+            yield
         voltage = float(self._exchange("CH3:VOLTage?"))
+        yield
         with self._select_channel3():
             current = float(self._exchange("CURRent?"))
             if not all(math.isfinite(v) and v >= 0 for v in (voltage, current)):
@@ -211,7 +244,41 @@ class SerialWorker(QObject):
             channels.append((3, voltage, current))
         return bool(value & 0x10), tuple(channels)
 
+    @pyqtSlot()
+    def start_poll(self):
+        if self._poll_steps is not None:
+            return
+        if self.instr is None:
+            self.poll_finished.emit()
+            return
+        self._poll_steps = self._read_state_steps()
+        self._advance_poll()
+
+    @pyqtSlot()
+    def _advance_poll(self):
+        if self._poll_steps is None:
+            return
+        try:
+            next(self._poll_steps)
+        except StopIteration as completed:
+            self._poll_steps = None
+            self.state_received.emit(*completed.value)
+            self.poll_finished.emit()
+        except Exception as exc:
+            self._cancel_poll()
+            self._exchange_error(f"Не удалось проверить состояние источника: {exc}", exc)
+        else:
+            # Return to the worker event loop between complete query/reply pairs.
+            self._poll_timer.start(1)
+
+    def _cancel_poll(self):
+        self._poll_timer.stop()
+        if self._poll_steps is not None:
+            self._poll_steps = None
+            self.poll_finished.emit()
+
     def poll_state(self):
+        self._cancel_poll()
         try:
             if self.instr is not None:
                 self.state_received.emit(*self._read_state())
