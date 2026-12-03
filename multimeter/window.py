@@ -260,7 +260,6 @@ class MultimeterWindow(MultimeterApp):
                 or self.operation is not None or self.shutdown_complete):
             return
         # Idle devices also need a liveness check; active polling supplies errors itself.
-        self.centralWidget().setEnabled(False)
         self.run_operation(
             lambda: self.instrument.query("*IDN?").strip(),
             self._health_received,
@@ -268,12 +267,10 @@ class MultimeterWindow(MultimeterApp):
         )
 
     def _health_received(self, identity):
-        self.centralWidget().setEnabled(True)
         if identity != self.identity:
             self._health_failed("Изменился ответ прибора. Подключитесь заново.")
 
     def _health_failed(self, message):
-        self.centralWidget().setEnabled(True)
         self.disconnect_instrument()
         self.connection_lost.emit()
         self.statusBar().showMessage(f"Связь с прибором потеряна: {message}")
