@@ -68,6 +68,7 @@ class ApplicationController:
         self.lan.error.connect(self.menu.statusBar().showMessage)
         self.lan.restore_requested.connect(self._restore_lan)
         self.lan.prepare_requested.connect(self._prepare_lan)
+        self.lan.static_requested.connect(self._configure_static_lan)
         self.lan.discovery.snapshot.connect(self._apply_lan_snapshot)
         self.lan.discovery.warning.connect(self.menu.statusBar().showMessage)
         self.lan.discovery.finished.connect(self._discovery_stopped)
@@ -188,6 +189,10 @@ class ApplicationController:
 
     def _prepare_lan(self, guid, configuration):
         self._queue_network_change(lambda: self.lan.prepare_network(guid, configuration))
+
+    def _configure_static_lan(self, guid, configuration):
+        self._queue_network_change(
+            lambda: self.lan.prepare_static_network(guid, configuration))
 
     def _queue_network_change(self, action):
         self._restore_pending = True

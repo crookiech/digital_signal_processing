@@ -1,6 +1,7 @@
 """Resolve the existing driver distribution independently of the working directory."""
 
 import ctypes
+import subprocess
 import sys
 from pathlib import Path
 
@@ -56,12 +57,21 @@ def _windows_libraries():
 
 def install_and_wait(name):
     """Run a visible elevated installer and wait; call from a worker thread."""
-    from ctypes import wintypes
     installer = find_installer(name)
     if installer is None:
         raise RuntimeError(f"Установщик drivers/{name} не найден.")
     if sys.platform != "win32":
         raise RuntimeError("Установщик драйвера рассчитан на Windows.")
+    return run_elevated_and_wait(installer, visible=True)
+
+
+def run_elevated_and_wait(executable, arguments=(), *, visible=False):
+    """Request UAC for one process and wait in a worker, preserving its exit code."""
+    from ctypes import wintypes
+    if sys.platform != "win32":
+        raise RuntimeError("Повышение прав рассчитано на Windows.")
+    executable = Path(executable)
+    name = executable.name
 
     class ShellExecuteInfo(ctypes.Structure):
         _fields_ = [
@@ -84,23 +94,24 @@ def install_and_wait(name):
     # Keep the process handle and finish shell dispatch before waiting.
     info.fMask = 0x00000040 | 0x00000100
     info.lpVerb = "runas"
-    info.lpFile = str(installer)
-    info.lpDirectory = str(installer.parent)
-    info.nShow = 1
+    info.lpFile = str(executable)
+    info.lpParameters = subprocess.list2cmdline([str(value) for value in arguments]) or None
+    info.lpDirectory = str(executable.parent)
+    info.nShow = 1 if visible else 0
     try:
         if not shell.ShellExecuteExW(ctypes.byref(info)):
             code = ctypes.get_last_error()
             if code == 1223:
-                raise RuntimeError("Установка отменена в запросе прав администратора Windows.")
+                raise RuntimeError("Операция отменена в запросе прав администратора Windows.")
             raise RuntimeError(f"Не удалось запустить {name}: ошибка Windows {code}.")
         if not info.hProcess:
-            raise RuntimeError(f"Windows не вернула процесс установщика {name}.")
+            raise RuntimeError(f"Windows не вернула процесс {name}.")
         try:
             if kernel.WaitForSingleObject(info.hProcess, 0xFFFFFFFF) != 0:
                 raise RuntimeError(f"Не удалось дождаться завершения {name}.")
             exit_code = wintypes.DWORD()
             if not kernel.GetExitCodeProcess(info.hProcess, ctypes.byref(exit_code)):
-                raise RuntimeError(f"Не удалось получить результат установки {name}.")
+                raise RuntimeError(f"Не удалось получить результат {name}.")
             return exit_code.value
         finally:
             kernel.CloseHandle(info.hProcess)

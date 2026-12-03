@@ -20,7 +20,7 @@ class OperationWorker(QThread):
             self.succeeded.emit(result)
 
 
-def prepare_lan(configurator, guid, configuration=None):
+def prepare_lan(configurator, guid, configuration=None, *, prepared_plan=None):
     from scapy.all import conf
     from scapy.arch.windows import get_windows_if_list
 
@@ -42,8 +42,21 @@ def prepare_lan(configurator, guid, configuration=None):
     if interface is None:
         raise RuntimeError("Npcap не видит выбранный Ethernet. Обновите адаптеры.")
         
-    plan = (configurator.prepare(guid, configuration) if configuration is not None
-            else configurator.prepare(guid))
+    if prepared_plan is not None:
+        from .network_utils import build_configured_plan, list_adapters
+        if prepared_plan["adapter"]["guid"] != guid:
+            raise ValueError("Сначала восстановите настройки предыдущего Ethernet.")
+        adapters = list_adapters()
+        selected = next((item for item in adapters if item["guid"] == guid), None)
+        if selected is None:
+            raise ValueError("Выбранный Ethernet недоступен.")
+        plan = build_configured_plan(selected, adapters, configuration)
+        if plan["change"]:
+            raise ValueError(
+                "Адрес Ethernet изменился. Восстановите настройки и примените IP ПК заново.")
+    else:
+        plan = (configurator.prepare(guid, configuration) if configuration is not None
+                else configurator.prepare(guid))
     plan["capture_interface"] = interface.get("network_name") or rf"\Device\NPF_{guid}"
     return plan
 

@@ -16,6 +16,7 @@ class LanWindow(QMainWindow):
         super().__init__()
         self.service = service
         self._adapter_signature = None
+        self._displayed_plan = None
         self.setWindowTitle("Настройка LAN мультиметров")
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         self.resize(720, 610)
@@ -45,14 +46,22 @@ class LanWindow(QMainWindow):
             self.fields[key] = field
             form.addRow(title, field)
         layout.addLayout(form)
+        hint = QLabel(
+            "В полях указаны настройки для применения; текущий IP виден в строке Ethernet. "
+            "Для статического IP прибора примените IP ПК без запуска DHCP."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
         controls = QHBoxLayout()
+        self.apply_button = QPushButton("Применить IP ПК")
         self.start_button = QPushButton("Запустить DHCP")
         self.stop_button = QPushButton("Остановить DHCP")
         self.restore_button = QPushButton("Восстановить Ethernet")
         self.start_button.clicked.connect(self._start)
+        self.apply_button.clicked.connect(self._apply_static)
         self.stop_button.clicked.connect(service.stop)
         self.restore_button.clicked.connect(service.restore)
-        for button in (self.start_button, self.stop_button, self.restore_button):
+        for button in (self.apply_button, self.start_button, self.stop_button, self.restore_button):
             controls.addWidget(button)
         layout.addLayout(controls)
         self.status = QLabel()
@@ -110,11 +119,20 @@ class LanWindow(QMainWindow):
     def _add_manual(self):
         try:
             address = normalize_ip(self.manual_ip.text())
-            self.service.add_manual(address)
+            self.service.add_manual(address, self.adapter_combo.currentData())
         except ValueError as exc:
             self.status.setText(f"Некорректный IP: {exc}")
         else:
             self.manual_ip.clear()
+
+    def _apply_static(self):
+        guid = self.adapter_combo.currentData()
+        if not guid:
+            self.status.setText("Выберите физический Ethernet-адаптер.")
+            return
+        self.service.configure_static(guid, {
+            key: self.fields[key].text().strip() for key in ("server_ip", "mask")
+        })
 
     def update_state(self):
         service = self.service
@@ -136,15 +154,26 @@ class LanWindow(QMainWindow):
             self.adapter_combo.setCurrentIndex(index)
             self.adapter_combo.blockSignals(False)
             self._select_adapter()
-        if service.plan is not None:
+        if self._displayed_plan is not None and service.plan is None:
+            self._select_adapter()
+        if service.plan is not None and service.plan is not self._displayed_plan:
             for key, field in self.fields.items():
                 field.setText(service.plan[key])
+        self._displayed_plan = service.plan
         busy = service.operation is not None or service.network_pending
         editable = not busy and service.plan is None
         self.adapter_combo.setEnabled(editable)
         self.refresh_button.setEnabled(editable)
-        for field in self.fields.values():
-            field.setEnabled(editable)
+        for key, field in self.fields.items():
+            field.setEnabled(editable or (
+                not busy and service.plan is not None
+                and "capture_interface" not in service.plan
+                and key in ("pool_start", "pool_end")
+            ))
+        self.apply_button.setEnabled(editable and bool(self.adapter_combo.currentData())
+                                     and not service.configurator.has_backup())
+        self.manual_ip.setEnabled(not busy)
+        self.add_button.setEnabled(not busy)
         self.start_button.setEnabled(not busy and service.server is None
                                      and bool(self.adapter_combo.currentData())
                                      and (service.plan is not None or not service.configurator.has_backup()))

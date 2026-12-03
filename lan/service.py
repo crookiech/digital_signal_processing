@@ -1,5 +1,7 @@
 """One DHCP server and Ethernet configuration for the entire application."""
 
+from ipaddress import IPv4Address, IPv4Interface
+
 from PyQt6.QtCore import QObject, QSettings, QTimer, pyqtSignal
 
 from ..multimeter.lan_workers import OperationWorker, prepare_lan
@@ -23,6 +25,7 @@ class LanService(QObject):
     error = pyqtSignal(str)
     restore_requested = pyqtSignal()
     prepare_requested = pyqtSignal(object, object)
+    static_requested = pyqtSignal(object, object)
     show_requested = pyqtSignal()
 
     def __init__(self, parent=None, settings=None, configurator=None, auto_discovery=True):
@@ -58,6 +61,7 @@ class LanService(QObject):
         self.restoring = False
         self.probes = {}
         self._manual_check = None
+        self._manual_adapter = None
         self.timer = QTimer(self)
         self.timer.setInterval(500)
         self.timer.timeout.connect(self.check_server)
@@ -106,14 +110,16 @@ class LanService(QObject):
         self._known_targets.add(normalize_ip(address))
         self._update_targets()
 
-    def add_manual(self, address):
+    def add_manual(self, address, guid=None):
         if self.shutting_down:
             return
         address = normalize_ip(address)
+        self._manual_adapter = guid
         self.manual_targets.add(address)
         self.settings.setValue("lan/manual_ips", sorted(self.manual_targets))
         self.settings.sync()
-        self.status = f"Проверка мультиметра {address}…"
+        hint = self._network_hint(address)
+        self.status = hint or f"Проверка мультиметра {address}…"
         self._manual_check = address
         self._update_targets()
         self.discovery.refresh()
@@ -128,11 +134,45 @@ class LanService(QObject):
                 status = "Мультиметр найден"
             else:
                 status = "Нет ответа мультиметра"
-            self.probes[address] = (status, entry.get("detail") or entry.get("identity", ""))
+            detail = entry.get("detail") or entry.get("identity", "")
+            hint = self._network_hint(address) if entry.get("reachable") is False else ""
+            if hint:
+                status = "Проверьте подсеть"
+                detail = f"{hint}\n\nОтвет VISA: {detail}"
+            self.probes[address] = (status, detail)
             if address == self._manual_check:
-                self.status = f"{address}: {status.lower()}."
+                self.status = hint or f"{address}: {status.lower()}."
                 self._manual_check = None
         self.changed.emit()
+
+    def _network_hint(self, address):
+        guid = self._manual_adapter or self.settings.value("lan/adapter", "")
+        selected = next((item for item in self.adapters if item["guid"] == guid), None)
+        if selected is None and len(self.adapters) == 1:
+            selected = self.adapters[0]
+        if selected is None:
+            return ""
+        if not selected["connected"]:
+            return f"Ethernet «{selected['name']}»: кабель не подключён."
+        target = IPv4Address(address)
+        if any(target in IPv4Interface(f"{a['ip']}/{a['mask']}").network
+               for a in selected["addresses"]):
+            return ""
+        actual = ", ".join(a["ip"] for a in selected["addresses"]) or "нет IPv4"
+        return (
+            f"У Ethernet «{selected['name']}» сейчас IP {actual}. "
+            f"Для подключения к {address} напрямую или через коммутатор "
+            "задайте IP ПК в той же подсети и нажмите «Применить IP ПК». "
+            "DHCP для статического адреса прибора запускать не нужно."
+        )
+
+    def _update_adapter(self, adapter):
+        if not isinstance(adapter, dict):
+            return
+        items = {item["guid"]: item for item in self.all_adapters}
+        items[adapter["guid"]] = adapter
+        self.all_adapters = list(items.values())
+        self.adapters = [item for item in self.all_adapters if item["ethernet"]]
 
     def _update_targets(self):
         self.discovery.set_targets(self.manual_targets | self._known_targets | self._lease_targets)
@@ -146,7 +186,7 @@ class LanService(QObject):
         if (self.shutting_down or self.network_pending or self.server is not None
                 or self.operation is not None):
             return
-        if self.plan is not None:
+        if self.plan is not None and "capture_interface" in self.plan:
             self._start_server(self.plan)
             self.changed.emit()
         else:
@@ -156,13 +196,44 @@ class LanService(QObject):
         self.settings.setValue("lan/adapter", guid)
 
     def prepare_network(self, guid, configuration):
+        def operation():
+            if self.plan is not None:
+                return prepare_lan(self.configurator, guid, configuration,
+                                   prepared_plan=self.plan)
+            return prepare_lan(self.configurator, guid, configuration)
         self._run(
-            lambda: prepare_lan(self.configurator, guid, configuration),
+            operation,
             self._start_server, "Подготовка Ethernet и запуск DHCP…",
+        )
+
+    def configure_static(self, guid, configuration):
+        if (self.shutting_down or self.network_pending or self.operation is not None
+                or self.server is not None or self.plan is not None
+                or self.configurator.has_backup()):
+            return
+        self.network_pending = True
+        self.changed.emit()
+        self.static_requested.emit(guid, configuration)
+        self.settings.setValue("lan/adapter", guid)
+
+    def prepare_static_network(self, guid, configuration):
+        def ready(plan):
+            self.plan = plan
+            self._update_adapter(plan["adapter"])
+            self.status = (
+                f"IP ПК применён: {plan['server_ip']} · маска {plan['mask']}. "
+                "DHCP не запущен. Добавьте IP, заданный на мультиметре."
+            )
+            self.discovery.refresh()
+
+        self._run(
+            lambda: self.configurator.prepare(guid, configuration, static_only=True),
+            ready, "Применение IP ПК… Подтвердите запрос прав Windows, если он появится.",
         )
 
     def _start_server(self, plan):
         self.plan = plan
+        self._update_adapter(plan["adapter"])
         if self.shutting_down:
             return
         try:
@@ -230,9 +301,10 @@ class LanService(QObject):
         def restore():
             if server is not None:
                 stop_server(server)
-            self.configurator.restore()
+            return self.configurator.restore()
 
-        def restored(_):
+        def restored(adapter):
+            self._update_adapter(adapter)
             self.server = None
             self.plan = None
             self.leases = {}
