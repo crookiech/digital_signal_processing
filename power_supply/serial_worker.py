@@ -27,6 +27,8 @@ class SerialWorker(QObject):
     state_received = pyqtSignal(bool, object)
     parameter_received = pyqtSignal(int, str, float)
     poll_finished = pyqtSignal()
+    measurements_received = pyqtSignal(object)
+    measurements_failed = pyqtSignal()
 
     def __init__(self):
         super().__init__()
@@ -34,6 +36,7 @@ class SerialWorker(QObject):
         self.instr = None
         self._running = False
         self._poll_steps = None
+        self.record_measurements = False
         self._poll_timer = QTimer(self)
         self._poll_timer.setSingleShot(True)
         self._poll_timer.timeout.connect(self._advance_poll)
@@ -90,6 +93,7 @@ class SerialWorker(QObject):
             self.error_occurred.emit(f"не удалось подключиться к {port}: {e}")
 
     def close_port(self, notify=True):
+        self.measurements_failed.emit()
         self._cancel_poll()
         self._running = False
         port = ""
@@ -251,8 +255,26 @@ class SerialWorker(QObject):
         if self.instr is None:
             self.poll_finished.emit()
             return
-        self._poll_steps = self._read_state_steps()
+        self._poll_steps = self._recording_poll_steps()
         self._advance_poll()
+
+    def _recording_poll_steps(self):
+        state = yield from self._read_state_steps()
+        if self.record_measurements:
+            channels = []
+            # UNI-T UDP3000 Programming Manual, section 6/7, page 4:
+            # MEASure:VOLTage? CH1 and MEASure:CURRent? CH1 (also CH2/CH3).
+            # These are actual output readings, unlike CHn:VOLTage?/CURRent?.
+            for channel in (1, 2, 3):
+                voltage = float(self._exchange(f"MEASure:VOLTage? CH{channel}"))
+                yield
+                current = float(self._exchange(f"MEASure:CURRent? CH{channel}"))
+                if not all(math.isfinite(value) for value in (voltage, current)):
+                    raise ValueError(f"Некорректные измеренные U/I CH{channel}")
+                channels.append((channel, voltage, current))
+                yield
+            self.measurements_received.emit(tuple(channels))
+        return state
 
     @pyqtSlot()
     def _advance_poll(self):
@@ -265,6 +287,7 @@ class SerialWorker(QObject):
             self.state_received.emit(*completed.value)
             self.poll_finished.emit()
         except Exception as exc:
+            self.measurements_failed.emit()
             self._cancel_poll()
             self._exchange_error(f"Не удалось проверить состояние источника: {exc}", exc)
         else:

@@ -6,6 +6,7 @@ from .styles import GLOBAL_QSS
 
 
 class PowerSupplyWindow(MainWindow):
+    recording_kind = "power_supply"
     sig_shutdown = pyqtSignal()
     sig_poll = pyqtSignal()
     state_changed = pyqtSignal(bool, str, bool, object)
@@ -16,6 +17,7 @@ class PowerSupplyWindow(MainWindow):
         self.identity = ""
         self.output_enabled = False
         self.channel_values = ()
+        self.measured_values = ()
         self._poll_pending = False
         self._claimed_resource = ""
         super().__init__()
@@ -35,6 +37,8 @@ class PowerSupplyWindow(MainWindow):
         self.worker.state_received.connect(self._state_received)
         self.worker.parameter_received.connect(self._parameter_received)
         self.worker.poll_finished.connect(self._poll_finished)
+        self.worker.measurements_received.connect(self._measurements_received)
+        self.worker.measurements_failed.connect(self._clear_measurements)
         self.worker.connection_lost.connect(self.connection_lost)
         self.sig_poll.connect(self.worker.start_poll)
         self.poll_timer.setInterval(1500)
@@ -85,6 +89,7 @@ class PowerSupplyWindow(MainWindow):
         self.btn_connect.setEnabled(True)
         self.baud_combo.setEnabled(not ok)
         if not ok:
+            self.measured_values = ()
             claims.release(self._claimed_resource, self)
             self._claimed_resource = ""
             self.output_enabled = False
@@ -137,9 +142,32 @@ class PowerSupplyWindow(MainWindow):
     def start_recording_polling(self):
         if not self._connected:
             raise RuntimeError("Источник питания не подключён.")
+        self.measured_values = ()
+        self.worker.record_measurements = True
         if not self.poll_timer.isActive():
             self.poll_timer.start()
         self._poll()
+
+    def set_recording_interval(self, interval_ms):
+        self.poll_timer.setInterval(interval_ms)
+
+    def _measurements_received(self, channels):
+        if self._connected:
+            self.measured_values = tuple(channels)
+
+    def _clear_measurements(self):
+        self.measured_values = ()
+
+    def recording_columns(self):
+        return tuple(f"CH{channel} · {quantity}"
+                     for channel in (1, 2, 3) for quantity in ("U, В", "I, А"))
+
+    def recording_values(self):
+        if not self.poll_timer.isActive():
+            return (None,) * 6
+        channels = {ch: (voltage, current) for ch, voltage, current in self.measured_values}
+        return tuple(value for ch in (1, 2, 3)
+                     for value in channels.get(ch, (None, None)))
 
     def device_unavailable(self):
         self.poll_timer.stop()

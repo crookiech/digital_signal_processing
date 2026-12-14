@@ -76,6 +76,7 @@ class MultimeterApp(QMainWindow):
         self.is_logging_to_file = False
         self.log_file = None
         self.log_file_path = ""
+        self._recording_reading = None
 
         self.measure_interval = 100 
         self.max_points = 10000     
@@ -773,6 +774,7 @@ class MultimeterApp(QMainWindow):
 
     def start_measurement(self):
         if not self.instrument or self.worker: return
+        self._recording_reading = None
         self.table.setRowCount(0)
         self.worker = MeasurementWorker(
             self.instrument, 
@@ -807,8 +809,9 @@ class MultimeterApp(QMainWindow):
             return
         self.value_label.setText(f"{value:+.6f}")
         current_unit = self.unit_label.text()
+        self._recording_reading = (value, self.current_func)
         row = self.table.rowCount()
-        time_str = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        time_str = datetime.now().strftime("%H:%M:%S")
         val_str = f"{value:.9E}"
         self.table.insertRow(row)
         self.table.setItem(row, 0, QTableWidgetItem(str(row + 1)))

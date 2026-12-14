@@ -6,6 +6,7 @@ from .main_window import MultimeterApp
 
 
 class MultimeterWindow(MultimeterApp):
+    recording_kind = "multimeter"
     state_changed = pyqtSignal(bool, str, bool, object)
     connection_lost = pyqtSignal()
 
@@ -220,6 +221,23 @@ class MultimeterWindow(MultimeterApp):
         if self.worker is None:
             self.start_measurement()
 
+    def set_recording_interval(self, interval_ms):
+        self.measure_interval = interval_ms
+        if self.worker is not None:
+            # The worker reads this duration between complete request/reply
+            # pairs. No restart, extra READ? or configuration I/O is needed.
+            self.worker.interval = interval_ms / 1000
+
+    def recording_columns(self):
+        unit = {"VOLT:DC": "U, В", "CURR:DC": "I, А", "RES": "R, Ом"}
+        return (unit.get(self.current_func, self.unit_label.text()),)
+
+    def recording_values(self):
+        reading = self._recording_reading
+        if self.worker is None or reading is None or reading[1] != self.current_func:
+            return (None,)
+        return (reading[0],)
+
     def start_file_logging(self, file_path, *, prepared_file=None):
         super().start_file_logging(file_path, prepared_file=prepared_file)
         self._publish_state()
@@ -233,6 +251,7 @@ class MultimeterWindow(MultimeterApp):
         self._publish_state()
 
     def disconnect_instrument(self):
+        self._recording_reading = None
         self._disconnecting = True
         try:
             if self.bound_device is not None or self.radio_lan.isChecked():

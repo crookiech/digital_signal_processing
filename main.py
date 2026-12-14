@@ -26,6 +26,7 @@ from .main_menu import MainMenu
 from .shared.appearance import configure_font
 from .shared.sessions import SessionManager
 from .shared.recording import RecordingCoordinator
+from .shared.recording_options import RecordingOptionsDialog
 from .shared.discovery import DeviceDiscovery
 from .shared.registry import DeviceRegistry
 from .shared.transport import parse_identity
@@ -49,6 +50,11 @@ def create_dac():
     return DacWindow()
 
 
+def create_internal_dac():
+    from .internal_dac.internal import InternalDacWindow
+    return InternalDacWindow()
+
+
 class ApplicationController:
     def __init__(self, app, auto_discovery=True, registry=None):
         self.app = app
@@ -58,9 +64,12 @@ class ApplicationController:
             "multimeter": self._create_debug_multimeter,
             "power_supply": create_power_supply,
             "converter": create_dac,
+            "internal_dac": create_internal_dac,
         }, self.menu)
         self.recording = RecordingCoordinator(self.menu)
         self.recording.changed.connect(self._update_recording_button)
+        self.recording.error.connect(
+            lambda message: QMessageBox.warning(self.menu, "Запись логов", message))
         self.menu.record_button.clicked.connect(self.toggle_all_recording)
         self.menu.device_requested.connect(self.open_device)
         self.menu.lan_requested.connect(self.show_lan)
@@ -73,6 +82,7 @@ class ApplicationController:
         self.lan.discovery.warning.connect(self.menu.statusBar().showMessage)
         self.lan.discovery.finished.connect(self._discovery_stopped)
         self.manager.finalizers.append(self.lan)
+        self.manager.finalizers.append(self.recording)
         self.menu.exit_requested.connect(self.shutdown)
         self.manager.shutdown_finished.connect(self.finish_shutdown)
         self.manager.shutdown_failed.connect(self.shutdown_failed)
@@ -118,7 +128,7 @@ class ApplicationController:
         if self.recording.active:
             button.setToolTip(f"Папка сеанса: {self.recording.path}")
             self.menu.statusBar().showMessage(
-                f"Общая запись: файлов {self.recording.writers} · {self.recording.path}"
+                f"Общая запись · {self.recording.interval_ms / 1000:g} с · {self.recording.path}"
             )
         else:
             button.setToolTip("Выбрать папку и начать общий сеанс записи подключённых приборов")
@@ -147,11 +157,15 @@ class ApplicationController:
                 "Сначала подключите приборы через их окна. Обнаружения карточки недостаточно.",
             )
             return
+        interval_ms = RecordingOptionsDialog.choose(
+            self.menu, count=len(windows), interval_ms=self.recording.interval_ms)
+        if interval_ms is None:
+            return
         directory = QFileDialog.getExistingDirectory(self.menu, "Папка для сеансов записи")
         if not directory:
             return
         try:
-            result = self.recording.start(windows, directory)
+            result = self.recording.start(windows, directory, interval_ms=interval_ms)
         except Exception as error:
             QMessageBox.warning(self.menu, "Общая запись", str(error))
             return
@@ -160,10 +174,6 @@ class ApplicationController:
             messages.append(
                 "Локальная запись остановлена; прежние файлы сохранены:\n"
                 + "\n".join(result.replaced)
-            )
-        if result.pollers:
-            messages.append(
-                "Опрос источников питания работает. Их сохранение в файл пока не реализовано."
             )
         if result.errors:
             messages.append("Не удалось запустить запись для части приборов:\n"
