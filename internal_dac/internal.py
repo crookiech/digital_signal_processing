@@ -1,35 +1,31 @@
-
 from datetime import datetime
 
-from PyQt6.QtCore import QIODeviceBase, pyqtSignal
+from PyQt6.QtCore import QIODeviceBase, Qt, QTimer, pyqtSignal
 from PyQt6.QtSerialPort import QSerialPort, QSerialPortInfo
 from PyQt6.QtWidgets import (
-    QComboBox, QHBoxLayout, QLabel, QMainWindow, QPlainTextEdit, QPushButton,
-    QVBoxLayout, QWidget,
+    QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QMainWindow,
+    QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
 )
 
 from .internalUart import parse_frame
-from ..shared.transport import claims
 
 BAUD_RATES = ("9600", "19200", "38400", "57600", "115200", "230400")
 
 
 class InternalDacWindow(QMainWindow):
-    recording_kind = "internal_dac"
     sig_close = pyqtSignal()
-    state_changed = pyqtSignal(bool, str, bool, object)
 
     def __init__(self, device=None):
         super().__init__()
         self.shutdown_complete = False
-        self._claimed_port = ""
-        self._recording_voltage = None
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
         self.setWindowTitle("Внутренний ЦАП")
-        self.resize(720, 520)
+        self.resize(720, 560)
         self.port = QSerialPort(self)
         self.port.readyRead.connect(self._read)
         self.port.errorOccurred.connect(self._port_error)
         self._buffer = bytearray()
+        self._last_frame = None
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -51,18 +47,31 @@ class InternalDacWindow(QMainWindow):
         self.start_button = QPushButton("Начать чтение")
         self.start_button.clicked.connect(self.toggle_reading)
         row.addWidget(self.start_button)
+
+        # --- кнопка настройки ЦАП ---
+        self.settings_button = QPushButton("Настройка ЦАП…")
+        self.settings_button.clicked.connect(self._open_settings)
+        row.addWidget(self.settings_button)
+
         row.addStretch()
         layout.addLayout(row)
-
-        self.value_label = QLabel("DAC: —")
-        self.value_label.setStyleSheet("font-size: 22px;")
-        layout.addWidget(self.value_label)
-        self.regs_label = QLabel("CR: —   SR: —")
-        layout.addWidget(self.regs_label)
+        # --- панель параметров (вместо value_label / regs_label) ---
+        params_box = QGroupBox("Параметры ЦАП")
+        form = QFormLayout(params_box)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        self._param_labels = {}
+        for key in ("Задано (DHR12R1)", "На выходе (DOR1)", "CR", "Канал 1",
+                    "DMA", "Триггер", "SR", "DMA underrun", "Калибровка"):
+            label = QLabel("—")
+            label.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            self._param_labels[key] = label
+            form.addRow(key + ":", label)
+        layout.addWidget(params_box)
 
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
-        self.log.setStyleSheet("QPlainTextEdit { background: white; color: #202020; }")
         self.log.setMaximumBlockCount(2000)
         layout.addWidget(self.log, 1)
 
@@ -98,50 +107,38 @@ class InternalDacWindow(QMainWindow):
             self.start_reading()
 
     def start_reading(self):
-        if self.shutdown_complete or self.port.isOpen():
-            return
         name = self.port_combo.currentData()
         if not name:
             self.statusBar().showMessage("COM-порт не выбран")
             return
-        if not claims.acquire(name, self):
-            self.statusBar().showMessage("COM-порт занят другим окном приложения.")
-            return
-        self._claimed_port = name
         self.port.setPortName(name)
         self.port.setBaudRate(int(self.baud_combo.currentText()))
         self.port.setDataBits(QSerialPort.DataBits.Data8)
         self.port.setParity(QSerialPort.Parity.NoParity)
         self.port.setStopBits(QSerialPort.StopBits.OneStop)
         self.port.setFlowControl(QSerialPort.FlowControl.NoFlowControl)
-        if not self.port.open(QIODeviceBase.OpenModeFlag.ReadOnly):
-            claims.release(name, self)
-            self._claimed_port = ""
-            self.statusBar().showMessage(f"Не удалось открыть {name}: {self.port.errorString()}")
+        if not self.port.open(QIODeviceBase.OpenModeFlag.ReadWrite):
+            self.statusBar().showMessage(
+                f"Не удалось открыть {name}: {self.port.errorString()}"
+            )
             return
         self._buffer.clear()
-        self._recording_voltage = None
         self.start_button.setText("Остановить чтение")
         self.port_combo.setEnabled(False)
         self.baud_combo.setEnabled(False)
         self.refresh_button.setEnabled(False)
-        self.statusBar().showMessage(f"Чтение {name}, {self.baud_combo.currentText()} бод")
-        self.state_changed.emit(True, "", False, ())
+        self.statusBar().showMessage(
+            f"Чтение {name}, {self.baud_combo.currentText()} бод"
+        )
 
     def stop_reading(self):
-        self._recording_voltage = None
         if self.port.isOpen():
             self.port.close()
-        if self._claimed_port:
-            claims.release(self._claimed_port, self)
-            self._claimed_port = ""
-        self._buffer.clear()
         self.start_button.setText("Начать чтение")
         self.port_combo.setEnabled(True)
         self.baud_combo.setEnabled(True)
         self.refresh_button.setEnabled(True)
         self.statusBar().showMessage("Чтение остановлено")
-        self.state_changed.emit(False, "", False, ())
 
     def _read(self):
         self._buffer += bytes(self.port.readAll())
@@ -161,47 +158,35 @@ class InternalDacWindow(QMainWindow):
         except ValueError as error:
             self.log.appendPlainText(f"{stamp}  ! {line}   ({error})")
             return
-        self.value_label.setText(
-            f"DAC: {frame.dor}  ({frame.voltage:.3f} В)   задано: {frame.dhr}"
-        )
-        self._recording_voltage = frame.voltage
-        self.regs_label.setText(
-            f"CR: 0x{frame.cr:04X} (канал {'включён' if frame.enabled else 'выключен'})"
-            f"   SR: 0x{frame.sr:04X}"
-        )
+        self._last_frame = frame
+        for key, value in frame.describe().items():
+            self._param_labels[key].setText(value)
         self.log.appendPlainText(f"{stamp}  {line}")
 
     def _port_error(self, error):
         if error == QSerialPort.SerialPortError.ResourceError:   # плату выдернули
-            self.stop_reading()
+            QTimer.singleShot(0, self.stop_reading)
             self.statusBar().showMessage("Связь с платой потеряна")
 
     def device_unavailable(self):
         self.stop_reading()
 
-    def start_recording_polling(self):
-        if not self.is_connected:
-            raise RuntimeError("Внутренний ЦАП не подключён.")
-        # Firmware streams frames itself; never send an invented polling command.
-
-    def recording_columns(self):
-        return ("U, В (расчёт по DOR)",)
-
-    def recording_values(self):
-        return (self._recording_voltage,)
-
     def disconnect_instrument(self):
         self.stop_reading()
 
+    # --- shutdown-контракт SessionManager --------------------------------
     def closeEvent(self, event):
-        # Like other device windows, hide without discarding the active session.
+        self.stop_reading()
         event.accept()
 
     def advance_shutdown(self):
-        if not self.shutdown_complete:
-            self.stop_reading()
-            self.shutdown_complete = True
-            self.close()
+        if self.shutdown_complete:
+            return True
+        self.stop_reading()
+        if self.port.isOpen():
+            return False
+        self.shutdown_complete = True
+        self.close()
         return True
 
     def resource_managers(self):
@@ -209,3 +194,18 @@ class InternalDacWindow(QMainWindow):
 
     def release_manager_references(self):
         pass
+    def _open_settings(self):
+        if not self.port.isOpen():
+            self.statusBar().showMessage("Сначала откройте порт")
+            return
+        from .settings_dialog import DacSettingsDialog
+        current_mv = self._last_frame.dhr * 3300 // 4095 if self._last_frame else 0
+        dlg = DacSettingsDialog(self._send_set_voltage, current_mv, self)
+        dlg.exec()
+
+    def _send_set_voltage(self, mv: int):
+        body = f"SET,{mv}"
+        cs = 0
+        for ch in body.encode("ascii"):
+            cs ^= ch
+        self.port.write(f"${body}*{cs:02X}\r\n".encode("ascii"))
